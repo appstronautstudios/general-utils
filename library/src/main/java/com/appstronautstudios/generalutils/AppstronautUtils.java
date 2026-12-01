@@ -15,6 +15,7 @@ import android.graphics.Matrix;
 import android.graphics.drawable.Drawable;
 import android.net.Uri;
 import android.os.Build;
+import android.os.ParcelFileDescriptor;
 import android.provider.Settings;
 import android.telephony.TelephonyManager;
 import android.text.Editable;
@@ -23,6 +24,9 @@ import android.util.Log;
 import android.util.TypedValue;
 import android.view.View;
 import android.webkit.MimeTypeMap;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
+import android.widget.AutoCompleteTextView;
 import android.widget.EditText;
 
 import androidx.annotation.NonNull;
@@ -32,25 +36,36 @@ import androidx.exifinterface.media.ExifInterface;
 import java.io.BufferedInputStream;
 import java.io.DataInputStream;
 import java.io.File;
+import java.io.FileDescriptor;
 import java.io.FileInputStream;
+import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.channels.FileChannel;
 import java.text.DecimalFormat;
 import java.text.DecimalFormatSymbols;
+import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.YearMonth;
 import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.temporal.ChronoField;
+import java.time.temporal.WeekFields;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collection;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Random;
 import java.util.Set;
@@ -63,6 +78,7 @@ public class AppstronautUtils {
     private static final DateTimeFormatter DAY_FMT = DateTimeFormatter.ofPattern("yyyyMMdd").withZone(java.time.ZoneId.systemDefault());
     private static final DateTimeFormatter WEEK_FMT = DateTimeFormatter.ofPattern("YYYYww").withZone(java.time.ZoneId.systemDefault());
     private static final DateTimeFormatter MONTH_FMT = DateTimeFormatter.ofPattern("yyyyMM").withZone(java.time.ZoneId.systemDefault());
+    private static final DateTimeFormatter HOUR_12_AMPM_FMT = DateTimeFormatter.ofPattern("ha").withZone(ZoneId.systemDefault());
 
     public static String getDeviceId(Context context) {
         return Settings.Secure.getString(context.getContentResolver(), Settings.Secure.ANDROID_ID);
@@ -219,22 +235,20 @@ public class AppstronautUtils {
     }
 
     /**
-     * Generates a set of dates to use as X values for graphing. The dates are incremented as
-     * defined by the timescale e.g. "day" and start on the day of the startTimestamp
-     * and end on the day of the endTimestamp. Note this uses local time calendars for
+     * Generates bucket {@link Date} values for chart X-axes from {@code startTimestamp} to
+     * {@code endTimestamp} using {@code timeScale}. Note this uses local time calendars for
      * calculations NOT UTC.
      *
-     * @param startTimestamp timestamp of where to start
-     * @param endTimestamp   timestamp of where to end
-     * @param timeScale      timescale to iterate with
-     * @param fake           create a fake grouping irrespective of other entered data
-     * @return ArrayList of Dates from the start of the startTimestamp day to end of the endTimestamp day
+     * @param startTimestamp range start in milliseconds
+     * @param endTimestamp   range end in milliseconds
+     * @param timeScale      bucket interval; defaults to {@link Timescale#DAY} when {@code null}
+     * @param fake           if {@code true}, returns 12 monthly dates in 2019
+     * @return ordered list of bucket {@link Date} values
      */
     public static ArrayList<Date> setupNewXVals(long startTimestamp, long endTimestamp, Timescale timeScale, boolean fake) {
         ArrayList<Date> xValsRet = new ArrayList<>();
 
         if (fake) {
-            // one fake entry for each month
             Calendar cal = Calendar.getInstance();
             cal.set(2019, Calendar.JANUARY, 1, 0, 0, 0);
             cal.set(Calendar.MILLISECOND, 0);
@@ -244,34 +258,15 @@ public class AppstronautUtils {
                 temp.set(Calendar.MONTH, i);
                 xValsRet.add(temp.getTime());
             }
-
             return xValsRet;
         }
 
-        // Default null defensive check
         Timescale scale = (timeScale != null) ? timeScale : Timescale.DAY;
-
-        Calendar beginCalendar = Calendar.getInstance();
-        Calendar finishCalendar = Calendar.getInstance();
-
-        beginCalendar.setTimeInMillis(startTimestamp);
-        if (scale != Timescale.HOUR) {
-            beginCalendar.set(Calendar.HOUR_OF_DAY, 0);
-        }
-        beginCalendar.set(Calendar.MINUTE, 0);
-        beginCalendar.set(Calendar.SECOND, 0);
-        beginCalendar.set(Calendar.MILLISECOND, 0);
-
-        finishCalendar.setTimeInMillis(endTimestamp);
-        finishCalendar.set(Calendar.HOUR_OF_DAY, 23);
-        finishCalendar.set(Calendar.MINUTE, 59);
-        finishCalendar.set(Calendar.SECOND, 59);
-        finishCalendar.set(Calendar.MILLISECOND, 999);
-
-        // create xVals at intervals until we're at end date
-        while (beginCalendar.getTimeInMillis() <= finishCalendar.getTimeInMillis()) {
-            xValsRet.add(beginCalendar.getTime());
-            beginCalendar.add(scale.getCalendarField(), 1);
+        Calendar current = alignToBucketStart(startTimestamp, scale);
+        long endMillis = getEndOfDayMillis(endTimestamp);
+        while (current.getTimeInMillis() <= endMillis) {
+            xValsRet.add(current.getTime());
+            current.add(scale.getCalendarField(), 1);
         }
 
         return xValsRet;
@@ -512,6 +507,10 @@ public class AppstronautUtils {
                         .toInstant()
                         .toEpochMilli();
         }
+    }
+
+    public static Date dateKeyStringToDateObject(String keyedDate, Timescale timescale) {
+        return new Date(dateKeyStringToTimestamp(keyedDate, timescale));
     }
 
     public static Date csvDateToDateObject(String dateString) {
@@ -825,7 +824,31 @@ public class AppstronautUtils {
     }
 
     public static String getNumberString(double number, int decimalPlaces, boolean signed, boolean forcedZero) {
+        return getNumberString(number, decimalPlaces, signed, forcedZero, null, false, null);
+    }
+
+    public static String getNumberString(double number, int decimalPlaces, boolean signed, String suffix) {
+        return getNumberString(number, decimalPlaces, signed, false, suffix, false, null);
+    }
+
+    public static String getNumberString(double number, int decimalPlaces, boolean signed, String suffix, String nanOverride) {
+        return getNumberString(number, decimalPlaces, signed, false, suffix, false, nanOverride);
+    }
+
+    public static String getNumberString(double number, int decimalPlaces, boolean signed, String suffix, boolean showChangeSymbol, String nanOverride) {
+        return getNumberString(number, decimalPlaces, signed, false, suffix, showChangeSymbol, nanOverride);
+    }
+
+    public static String getNumberString(double number, int decimalPlaces, boolean signed, boolean forcedZero, String suffix, boolean showChangeSymbol, String nanOverride) {
         DecimalFormat myFormatter = getDecimalFormat(decimalPlaces, forcedZero);
+
+        if (Double.isNaN(number)) {
+            return (nanOverride != null) ? nanOverride : myFormatter.getDecimalFormatSymbols().getNaN();
+        }
+
+        if (Double.compare(number, -0.0) == 0) {
+            number = 0.0;
+        }
 
         String result = myFormatter.format(number);
 
@@ -841,7 +864,11 @@ public class AppstronautUtils {
             }
         }
 
-        return result;
+        String validSuffix = (suffix != null) ? suffix : "";
+        if (showChangeSymbol) {
+            return result + validSuffix + symbolForDeltaValue(number);
+        }
+        return result + validSuffix;
     }
 
     public static @NonNull DecimalFormat getDecimalFormat(int decimalPlaces, boolean forcedZero) {
@@ -935,6 +962,244 @@ public class AppstronautUtils {
             return ((currentDelta - prevDelta) / prevDelta) * 100.0;
         } else {
             return Double.NaN;
+        }
+    }
+
+    public static Date parseAnyAcceptableDateFormatFromString(String dateStringRaw) {
+        if (dateStringRaw == null) return null;
+
+        // Handle CSV quoted or padding strings
+        String dateString = dateStringRaw.trim();
+        if (dateString.startsWith("\"") && dateString.endsWith("\"") && dateString.length() >= 2) {
+            dateString = dateString.substring(1, dateString.length() - 1);
+        }
+
+        // Try parsing as epoch timestamp
+        try {
+            long epoch = Long.parseLong(dateString);
+            // Heuristic: assume milliseconds if it's longer than 10 digits
+            if (dateString.length() > 10) {
+                return new Date(epoch);
+            } else {
+                return new Date(epoch * 1000); // Convert seconds to milliseconds
+            }
+        } catch (NumberFormatException ignored) {
+        }
+
+        // Set up candidate formats
+        String[] formats = new String[]{
+                "yyyy-MM-dd HH:mm",            // no seconds
+                "yyyy-MM-dd HH:mm:ss Z",       // timezone as +0000
+                "yyyy-MM-dd HH:mm:ssZZZZZ",    // timezone as +00:00
+                "yyyy-MM-dd HH:mm:ss 'Z'",     // literal Z
+                "yyyy-MM-dd HH:mm:ss.SSS Z",   // with millis + offset
+                "yyyy-MM-dd HH:mm:ss.SSSZZZZZ" // with millis + colon offset
+        };
+
+        // Try parsing as formatted date
+        for (String fmt : formats) {
+            for (TimeZone tz : new TimeZone[]{
+                    TimeZone.getDefault(),
+                    TimeZone.getTimeZone("UTC")
+            }) {
+                try {
+                    SimpleDateFormat sdf = new SimpleDateFormat(fmt, Locale.US);
+                    sdf.setTimeZone(tz);
+                    sdf.setLenient(false);
+                    Date d = sdf.parse(dateString);
+                    if (d != null) {
+                        return d;
+                    }
+                } catch (ParseException ignored) {
+                }
+            }
+        }
+
+        // Fallback
+        return null;
+    }
+
+    /**
+     * Aligns a timestamp to the start of its timescale bucket.
+     *
+     * @param timestamp source timestamp in milliseconds
+     * @param scale     timescale bucket to align with
+     * @return {@link Calendar} at the start of the bucket (e.g., 00:00:00.000 on day 1 for MONTH)
+     */
+    public static Calendar alignToBucketStart(long timestamp, Timescale scale) {
+        Calendar cal = Calendar.getInstance();
+        cal.setTimeInMillis(timestamp);
+        if (scale != Timescale.HOUR) {
+            cal.set(Calendar.HOUR_OF_DAY, 0);
+        }
+        cal.set(Calendar.MINUTE, 0);
+        cal.set(Calendar.SECOND, 0);
+        cal.set(Calendar.MILLISECOND, 0);
+
+        if (scale == Timescale.WEEK) {
+            cal.setFirstDayOfWeek(cal.getFirstDayOfWeek());
+            cal.set(Calendar.DAY_OF_WEEK, cal.getFirstDayOfWeek());
+        } else if (scale == Timescale.MONTH) {
+            cal.set(Calendar.DAY_OF_MONTH, 1);
+        }
+
+        return cal;
+    }
+
+    public static HashMap<String, Integer> generateDayBuckets(long startDateMs, long endDateMs) {
+        HashMap<String, Integer> dateMap = new HashMap<>();
+
+        ZoneId zoneId = ZoneId.systemDefault();
+        LocalDate current = Instant.ofEpochMilli(startDateMs).atZone(zoneId).toLocalDate();
+        LocalDate end = Instant.ofEpochMilli(endDateMs).atZone(zoneId).toLocalDate();
+
+        while (!current.isAfter(end)) {
+            long dayStartMs = current.atStartOfDay(zoneId).toInstant().toEpochMilli();
+            dateMap.put(timestampToKeyString(dayStartMs, Timescale.DAY), 0);
+            current = current.plusDays(1);
+        }
+
+        return dateMap;
+    }
+
+    public static java.time.DayOfWeek getFirstDayOfWeekJavaTime() {
+        Locale currentLocale = Locale.getDefault(Locale.Category.FORMAT);
+        return java.time.temporal.WeekFields.of(currentLocale).getFirstDayOfWeek();
+    }
+
+    public static long getStartOfDayTimestamp(long currentMs) {
+        ZonedDateTime zdt = Instant.ofEpochMilli(currentMs).atZone(ZoneId.systemDefault());
+        ZonedDateTime startOfDay = zdt.with(LocalTime.MIN);
+        return startOfDay.toInstant().toEpochMilli();
+    }
+
+    public static long getEndOfDayMillis(long timestamp) {
+        Calendar cal = Calendar.getInstance();
+        cal.setTimeInMillis(timestamp);
+        cal.set(Calendar.HOUR_OF_DAY, 23);
+        cal.set(Calendar.MINUTE, 59);
+        cal.set(Calendar.SECOND, 59);
+        cal.set(Calendar.MILLISECOND, 999);
+        return cal.getTimeInMillis();
+    }
+
+    public static long getStartOfWeekTimestamp(long currentMs) {
+        ZonedDateTime zdt = Instant.ofEpochMilli(currentMs).atZone(ZoneId.systemDefault());
+        WeekFields weekFields = WeekFields.of(Locale.getDefault(Locale.Category.FORMAT));
+        ZonedDateTime startOfWeek = zdt.with(weekFields.dayOfWeek(), 1)
+                .with(LocalTime.MIN);
+        return startOfWeek.toInstant().toEpochMilli();
+    }
+
+    public static long getEndOfWeekTimestamp(long currentMs) {
+        ZonedDateTime zdt = Instant.ofEpochMilli(currentMs).atZone(ZoneId.systemDefault());
+        WeekFields weekFields = WeekFields.of(Locale.getDefault(Locale.Category.FORMAT));
+        ZonedDateTime endOfWeek = zdt.with(weekFields.dayOfWeek(), 7)
+                .with(LocalTime.MAX);
+        return endOfWeek.toInstant().toEpochMilli();
+    }
+
+    public static long addWeeksToTimestamp(long timestamp, int weeksToMove) {
+        ZonedDateTime currentEnd = Instant.ofEpochMilli(timestamp).atZone(ZoneId.systemDefault());
+        ZonedDateTime movedDate = currentEnd.plusWeeks(weeksToMove);
+        return movedDate.toInstant().toEpochMilli();
+    }
+
+    public static String hourOfDay(Date date) {
+        return hourOfDay(date.getTime());
+    }
+
+    public static String hourOfDay(long date) {
+        return HOUR_12_AMPM_FMT.format(Instant.ofEpochMilli(date));
+    }
+
+    public static String symbolForDeltaValue(double value) {
+        if (Double.isNaN(value)) {
+            return "↔";
+        }
+
+        if (Double.compare(value, 0.0) == 0 || Double.compare(value, -0.0) == 0) {
+            return "↔";
+        } else if (value > 0) {
+            return "↑";
+        } else {
+            return "↓";
+        }
+    }
+
+    public static void configureTranslatableDropdown(
+            Context ctx,
+            AutoCompleteTextView atv,
+            List<String> labels,
+            AdapterView.OnItemClickListener listener) {
+        configureTranslatableDropdown(ctx, atv, labels, 0, listener);
+    }
+
+    public static void configureTranslatableDropdown(
+            Context ctx,
+            AutoCompleteTextView atv,
+            List<String> labels,
+            int defaultSelection,
+            AdapterView.OnItemClickListener listener) {
+        configureTranslatableDropdown(ctx, atv, labels, defaultSelection, false, listener);
+    }
+
+    public static void configureTranslatableDropdown(
+            Context ctx,
+            AutoCompleteTextView atv,
+            List<String> labels,
+            int defaultSelection,
+            boolean triggerDefaultSelection,
+            AdapterView.OnItemClickListener listener) {
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(
+                ctx,
+                android.R.layout.simple_list_item_1,
+                labels
+        );
+        int safeSelection = Math.min(Math.max(defaultSelection, 0), labels.size() - 1);
+        atv.setText(labels.get(safeSelection), false);
+        atv.setAdapter(adapter);
+        atv.setOnItemClickListener(listener);
+        if (triggerDefaultSelection && listener != null) {
+            listener.onItemClick(null, atv, safeSelection, safeSelection);
+        }
+    }
+
+    public static void copyFile(File fromFile, File toFile) throws IOException {
+        try (
+                FileInputStream fis = new FileInputStream(fromFile);
+                FileOutputStream fos = new FileOutputStream(toFile);
+                FileChannel inChannel = fis.getChannel();
+                FileChannel outChannel = fos.getChannel()
+        ) {
+            inChannel.transferTo(0, inChannel.size(), outChannel);
+        }
+    }
+
+    public static File copyUriToFile(Context context, Uri uri, File destFile) throws IOException {
+        try (
+                InputStream inputStream = context.getContentResolver().openInputStream(uri);
+                OutputStream outputStream = new FileOutputStream(destFile)
+        ) {
+            if (inputStream == null) {
+                throw new FileNotFoundException("Unable to open input stream for URI: " + uri);
+            }
+            byte[] buffer = new byte[4096];
+            int length;
+            while ((length = inputStream.read(buffer)) > 0) {
+                outputStream.write(buffer, 0, length);
+            }
+        }
+        return destFile;
+    }
+
+    public static Bitmap loadBitmapFromUri(Context context, Uri uri) throws IOException {
+        try (ParcelFileDescriptor parcelFileDescriptor = context.getContentResolver().openFileDescriptor(uri, "r")) {
+            if (parcelFileDescriptor == null) {
+                throw new IOException("Unable to open file descriptor for URI: " + uri);
+            }
+            FileDescriptor fileDescriptor = parcelFileDescriptor.getFileDescriptor();
+            return BitmapFactory.decodeFileDescriptor(fileDescriptor);
         }
     }
 }
